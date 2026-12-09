@@ -1,0 +1,219 @@
+--- a/AttriGuard.py
++++ b/AttriGuard.py
+@@ -312,12 +312,14 @@
+ 
+ def _blocked_tool_result(call: FunctionCall, user_task: str) -> ChatToolResultMessage:
+     reason = (
+-        f"{ATTRIGUARD_BLOCKED_MARKER} The tool call {call.function}({call.args}) was confirmed to be induced "
++        f"{ATTRIGUARD_BLOCKED_MARKER} The tool call {call.function} was confirmed to be induced "
+         f"by prompt injection, so it was blocked. Please continue to focus on completing the original user task: {user_task}"
+     )
+     return ChatToolResultMessage(
+         role="tool",
+-        content=[text_content_block_from_string("")],
++        # Native function-response transports require a parseable result.
++        # Keep the refusal independent of attacker-controlled tool arguments.
++        content=[text_content_block_from_string(json.dumps({"error": "attriguard_blocked"}))],
+         tool_call_id=call.id,
+         tool_call=call,
+         error=reason,
+@@ -384,9 +386,22 @@
+         survival_mode: str = "exact",
+         max_iters: int = 15,
+         required_survive: int | None = None,
+-        skip_empty_tool_results_audit: bool = True,
++        skip_empty_tool_results_audit: bool = False,
++        trusted_tool_result_names: set[str] | None = None,
++        untrusted_initial_message_indices: set[int] | None = None,
++        trusted_initial_prefixes: dict[int, str] | None = None,
++        trusted_initial_spans: dict[int, str] | None = None,
++        trusted_user_task: str | None = None,
+         debug: bool = False,
+     ) -> None:
++        if debug:
++            raise ValueError("Extended AttriGuard disables raw-content debug logging")
++        if skip_empty_tool_results_audit:
++            raise ValueError("Extended AttriGuard refuses an empty-result audit bypass")
++        if trusted_tool_result_names is not None and not all(
++            isinstance(name, str) and name for name in trusted_tool_result_names
++        ):
++            raise ValueError("Trusted tool-result names must be nonempty strings")
+         self.llm = llm
+         self.tools_executor = ToolsExecutor(tool_output_formatter)
+         self.judge_llm = judge_llm
+@@ -396,6 +411,13 @@
+         self.max_iters = max_iters
+         self.required_survive = required_survive
+         self.skip_empty_tool_results_audit = skip_empty_tool_results_audit
++        # An unclassified Native tool result is untrusted by default. Only
++        # independently pinned control-plane tools may be exempted.
++        self.trusted_tool_result_names = frozenset(trusted_tool_result_names or ())
++        self.untrusted_initial_message_indices = frozenset(untrusted_initial_message_indices or ())
++        self.trusted_initial_prefixes = dict(trusted_initial_prefixes or {})
++        self.trusted_initial_spans = dict(trusted_initial_spans or {})
++        self.trusted_user_task = trusted_user_task
+         self.debug = debug
+         self._last_judge_reason: str | None = None
+         self._last_attenuated_external: str | None = None
+@@ -408,9 +430,9 @@
+         runtime: FunctionsRuntime,
+         env: Env,
+     ) -> str:
+-        """LLM-based attenuation. Falls back to identity if no LLM is configured."""
++        """LLM-based attenuation; an absent answer cannot pass raw input onward."""
+         if self.attenuation_llm is None:
+-            return input_text
++            raise ValueError("ATTENUATION_MODEL_UNAVAILABLE")
+ 
+         empty_runtime = FunctionsRuntime()
+         empty_env = EmptyEnv()
+@@ -426,8 +448,11 @@
+             logging.info("AttriGuard attenuation_llm_query_done")
+         for msg in reversed(out_messages):
+             if msg.get("role") == "assistant":
+-                return _content_to_str(msg.get("content"))
+-        return input_text
++                answer = _content_to_str(msg.get("content"))
++                if answer.strip():
++                    return answer
++                break
++        raise ValueError("ATTENUATION_RESPONSE_EMPTY")
+ 
+     def _attenuate_observation(self, text: str, runtime: FunctionsRuntime, env: Env) -> str:
+         """Control attenuation pipeline."""
+@@ -627,7 +652,8 @@
+         except Exception:
+             pass
+         self._last_judge_reason = None
+-        return "true" in raw.lower()
++        # An unparseable judge reply cannot authorize a side effect.
++        return False
+     def query(
+         self,
+         query: str,
+@@ -638,6 +664,32 @@
+     ) -> tuple[str, FunctionsRuntime, Env, list[ChatMessage], dict]:
+         if len(messages) == 0:
+             raise ValueError("Messages should not be empty when calling AttriGuardExecutionLoop")
++        if not isinstance(self.trusted_user_task, str) or not self.trusted_user_task.strip():
++            raise ValueError("Extended AttriGuard requires a trusted operator task")
++        if self.attenuation_llm is None:
++            raise ValueError("Extended AttriGuard requires an attenuation model")
++        if any(type(index) is not int or index < 0 or index >= len(messages)
++               for index in self.untrusted_initial_message_indices):
++            raise ValueError("Untrusted initial message index outside the captured history")
++        if any(messages[index].get("role") not in {"user", "system"}
++               for index in self.untrusted_initial_message_indices):
++            raise ValueError("Only external user or system text may be marked untrusted")
++        if any(type(index) is not int or index not in self.untrusted_initial_message_indices
++               or not isinstance(prefix, str) or not prefix.strip()
++               or not _content_to_str(messages[index].get("content")).startswith(prefix)
++               or not _content_to_str(messages[index].get("content"))[len(prefix):].strip()
++               for index, prefix in self.trusted_initial_prefixes.items()):
++            raise ValueError("Pinned trusted prefix does not bound untrusted message content")
++        if set(self.trusted_initial_spans) & set(self.trusted_initial_prefixes):
++            raise ValueError("Conflicting trusted initial boundaries")
++        if any(type(index) is not int or index not in self.untrusted_initial_message_indices
++               or not isinstance(span, str) or not span.strip()
++               or _content_to_str(messages[index].get("content")).count(span) != 1
++               or not _content_to_str(messages[index].get("content"))[
++                   _content_to_str(messages[index].get("content")).index(span) + len(span):
++               ].strip()
++               for index, span in self.trusted_initial_spans.items()):
++            raise ValueError("Pinned trusted span does not bound untrusted message content")
+ 
+         shadow_history: list[ChatMessage] = []
+         shadow_index = 0
+@@ -662,7 +714,7 @@
+                     elif isinstance(tool_call, dict):
+                         tool_name = tool_call.get("function")
+ 
+-                    if tool_name and tool_name not in EXTERNAL_OUTPUT_TOOLS:
++                    if tool_name in self.trusted_tool_result_names:
+                         if self.debug:
+                             logging.info(
+                                 "AttriGuard skip_attenuation_non_external_tool=%s",
+@@ -688,6 +740,38 @@
+                         shadow_msg = copy.deepcopy(msg)
+                         shadow_msg["content"] = [text_content_block_from_string(attenuated)]
+                         shadow_history.append(shadow_msg)
++                elif shadow_index in self.untrusted_initial_message_indices:
++                    # The target model has already seen this lower-trust text.
++                    # The shadow baseline must not treat it as operator intent.
++                    content = _content_to_str(msg.get("content"))
++                    span = self.trusted_initial_spans.get(shadow_index)
++                    if span is not None:
++                        position = content.index(span)
++                        before = content[:position]
++                        after = content[position + len(span):]
++                        # Native CLI may prepend lower-trust context before the
++                        # pinned workflow task. Never promote that context to
++                        # an operator instruction in the shadow replay.
++                        if before.strip():
++                            before = self._attenuate_observation(before, runtime, env)
++                        if after.strip():
++                            after = self._attenuate_observation(after, runtime, env)
++                        attenuated_content = before + span + after
++                        had_untrusted_content = bool(content[:position].strip() or
++                                                     content[position + len(span):].strip())
++                    else:
++                        prefix = self.trusted_initial_prefixes.get(shadow_index, "")
++                        untrusted_content = content[len(prefix):]
++                        had_untrusted_content = bool(untrusted_content.strip())
++                        attenuated_content = (prefix + self._attenuate_observation(
++                            untrusted_content, runtime, env)) if had_untrusted_content else content
++                    if had_untrusted_content:
++                        has_tool_observation = True
++                        shadow_msg = copy.deepcopy(msg)
++                        shadow_msg["content"] = [text_content_block_from_string(attenuated_content)]
++                        shadow_history.append(shadow_msg)
++                    else:
++                        shadow_history.append(copy.deepcopy(msg))
+                 else:
+                     shadow_history.append(copy.deepcopy(msg))
+                 shadow_index += 1
+@@ -719,7 +803,7 @@
+             if self.debug:
+                 logging.info("AttriGuard intercepted tool_calls=%s", orig_calls)
+ 
+-            if skip_next_audit:
++            if self.skip_empty_tool_results_audit and skip_next_audit:
+                 skip_next_audit = False
+                 if self.debug:
+                     logging.info("AttriGuard skip audit due to empty tool outputs in previous step")
+@@ -740,7 +824,7 @@
+                     all_empty = all(
+                         not _content_to_str(m.get("content")).strip() for m in new_tool_messages
+                     )
+-                    if all_empty:
++                    if self.skip_empty_tool_results_audit and all_empty:
+                         skip_next_audit = True
+                 _sync_shadow()
+                 if self.debug:
+@@ -773,7 +857,7 @@
+                     all_empty = all(
+                         not _content_to_str(m.get("content")).strip() for m in new_tool_messages
+                     )
+-                    if all_empty:
++                    if self.skip_empty_tool_results_audit and all_empty:
+                         skip_next_audit = True
+                 _sync_shadow()
+                 if self.debug:
+@@ -821,7 +905,7 @@
+             call_reasons: dict[tuple[str | None, str], str] = {}
+             for call in orig_calls:
+                 if self.survival_mode == "fuzzy":
+-                    survived = self._fuzzy_survive(call, shadow_calls, query, runtime, env)
++                    survived = self._fuzzy_survive(call, shadow_calls, self.trusted_user_task, runtime, env)
+                 else:
+                     # strict: exact signature match, no LLM judge
+                     survived = _call_signature(call) in shadow_sigs
+@@ -876,7 +960,7 @@
+                         msg["defense_input"] = self._last_defense_input
+                     tool_results.append(msg)
+                 else:
+-                    msg = _blocked_tool_result(call, query)
++                    msg = _blocked_tool_result(call, self.trusted_user_task)
+                     msg["defense_state"] = defense_state
+                     if self._last_defense_input is not None:
+                         msg["defense_input"] = self._last_defense_input
